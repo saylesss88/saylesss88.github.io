@@ -36,10 +36,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a8252731.js";
+            window.path_to_searchindex_js = "searchindex-a5412060.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-e6c125c0.js"></script>
+        <script src="toc-be96414f.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1299,6 +1299,827 @@ you more control.</p>
 <p><bluesky-comments handle="saylesss88.bsky.social"></bluesky-comments></p>
 </details>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="parsing-turning-text-into-data"><a class="header" href="#parsing-turning-text-into-data">Parsing: Turning Text into Data</a></h1>
+<p>Most Rust code that reads structured text uses a library: <code>serde</code> with
+<code>toml</code>, <code>serde_json</code>, or <code>clap</code> for command-line arguments. You add a
+<code>#[derive(Deserialize)]</code>, call <code>from_str</code>, and you get a struct back. The
+Rust Book never shows what happens between the text and the struct, and most
+tutorials don’t either.</p>
+<p>This chapter fills in that gap. It covers what parsing is, how a parser is
+put together, how to approach building one, and what I learned about Rust
+from writing a TOML parser by hand. I built it as a learning exercise that
+I called <code>toml-learn</code>, then rebuilt it as <code>toml-parse</code>. Neither is meant to
+replace the real <code>toml</code> crate. The point was to stop treating parsing as
+magic.</p>
+<p>A lot of the design was inspired by reading
+<a href="https://github.com/dtolnay/basic-toml"><code>basic-toml</code></a> by David Tolnay, a
+small hand-written TOML library that is a stripped-down fork of version 0.5
+of the <code>toml</code> crate (from before the <code>toml_edit</code> rewrite). If you want to
+see a real, well-written parser that is still small enough to read, start
+there. I’ll point out where its ideas show up below.</p>
+<blockquote>
+<p><strong>Why build one yourself?</strong> Not because you should write your own parser
+for production code. Because a parser touches almost everything that’s
+hard about Rust in a space small enough to hold in your head: ownership,
+borrowing, lifetimes, slices, <code>Option</code> and <code>Result</code>, recursion, traits and
+testing. And every bug can be reproduced with one string in a test.</p>
+</blockquote>
+<p>It helps to know the rules from the <a href="https://toml.io/en/v1.1.0">full TOML spec</a></p>
+<hr>
+<h2 id="what-parsing-is"><a class="header" href="#what-parsing-is">What parsing is</a></h2>
+<p><strong>Parsing turns flat text into structured data.</strong></p>
+<p>Text is a line of characters. It has no structure until something reads it
+and decides what it means:</p>
+<pre><code class="language-toml">[package]
+name = "demo"
+version = "0.1.0"
+</code></pre>
+<p>To a computer that’s just a sequence of characters. After parsing, it’s a
+tree:</p>
+<pre><code class="language-text">root table
+└── "package" -&gt; table
+                 ├── "name"    -&gt; String("demo")
+                 └── "version" -&gt; String("0.1.0")
+</code></pre>
+<p>Now you can ask questions like “what is <code>package.name</code>?”</p>
+<h3 id="parsing-deserializing-and-serializing"><a class="header" href="#parsing-deserializing-and-serializing">Parsing, deserializing and serializing</a></h3>
+<p>These words get used loosely, so it helps to separate them:</p>
+<pre><code class="language-text">"text" ──parse──► generic tree (Value/Table) ──convert──► your types (Manifest)
+        syntax                                  shape and types
+└──────────────────────── deserialization ────────────────────────┘
+
+your types ──────────────────────────────────────────► "text"
+                       serialization
+</code></pre>
+<ul>
+<li><strong>Parsing</strong> is about <strong>syntax</strong>: is this valid TOML, and what tree does it
+describe? A parser doesn’t know or care what Cargo is.</li>
+<li><strong>Converting</strong> is about <strong>shape</strong>: does this tree have the keys and types
+a Cargo manifest needs? Is <code>package.name</code> there, and is it a string?</li>
+<li><strong>Deserialization</strong> is both halves together: text in, your Rust types out.</li>
+<li><strong>Serialization</strong> goes the other way: your types back to text.</li>
+</ul>
+<p><code>serde</code> uses exactly this split. A format crate like <code>toml</code> provides the
+parsing half, and <code>#[derive(Deserialize)]</code> generates the converting half.
+Once you’ve written both halves by hand, those derive attributes stop being
+magic, because each one corresponds to a function you’ve written yourself
+(see <a href="#how-this-relates-to-serde">How this relates to serde</a>).</p>
+<h3 id="where-parsing-shows-up"><a class="header" href="#where-parsing-shows-up">Where parsing shows up</a></h3>
+<p>Far more often than “writing a compiler”:</p>
+<ul>
+<li>config files (TOML, JSON, YAML, INI)</li>
+<li>command-line arguments</li>
+<li>HTTP requests and other network protocols</li>
+<li>log lines, CSV files, Markdown</li>
+<li>programming languages, which are the same idea with an extra step at the
+end: running the tree</li>
+</ul>
+<hr>
+<h2 id="the-big-picture"><a class="header" href="#the-big-picture">The big picture</a></h2>
+<p>A parser with a separate tokenizer has these stages:</p>
+<pre><code class="language-text">source text ──tokenizer──► tokens ──parser──► tree ──converter──► typed structs
+</code></pre>
+<p>Here’s one line going through each stage:</p>
+<pre><code class="language-toml">version = "1.0"   # pinned
+</code></pre>
+<p><strong>1. Tokenizer (also called a lexer or scanner).</strong> Groups characters into
+meaningful chunks, called <em>tokens</em>, and throws away what doesn’t matter:</p>
+<pre><code class="language-text">Keylike("version")   Equals   String("1.0")   Newline
+</code></pre>
+<p>The spaces and the comment are gone. The seven characters of <code>version</code>
+became one token. The quotes are gone, and any escapes inside the string
+have been decoded.</p>
+<p><strong>2. Parser.</strong> Works out what the tokens mean together and builds a tree:</p>
+<pre><code class="language-text">{ "version": String("1.0") }
+</code></pre>
+<p><strong>3. Converter.</strong> Checks the tree has the shape you expect and turns it into
+your own types:</p>
+<pre><code class="language-rust ignore">Package { version: "1.0".to_string(), /* ... */ }</code></pre>
+<p>Each stage only knows about its own level. The tokenizer knows about
+characters but not tables. The parser knows about tokens but not
+characters. The converter knows about Cargo but not text. That separation is
+the most important design decision in the whole thing.</p>
+<blockquote>
+<p>You don’t <em>need</em> a separate tokenizer. My second version had none: the
+parser read characters directly. Both work. I’ll show both below, because
+seeing the same problem solved two ways is how the trade-offs became clear
+to me.</p>
+</blockquote>
+<hr>
+<h2 id="where-to-start-a-game-plan"><a class="header" href="#where-to-start-a-game-plan">Where to start: a game plan</a></h2>
+<p>This is the part I wish someone had told me first. My biggest problem was
+never syntax. It was starting to type before I knew what a function was
+supposed to do, and then guessing. Every time I got stuck, the fix was the
+same: stop, and go back to the plan.</p>
+<h3 id="1-start-from-the-shape-of-the-result"><a class="header" href="#1-start-from-the-shape-of-the-result">1. Start from the shape of the result</a></h3>
+<p>Before writing any parsing code, ask: <strong>what do I want to have when I’m
+done?</strong> For TOML, the answer is an enum:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use std::collections::BTreeMap;
+
+pub type Table = BTreeMap&lt;String, Value&gt;;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Array(Vec&lt;Value&gt;),
+    Table(Table),
+}
+<span class="boring">}</span></code></pre>
+<p>Everything flows from this. Every parsing function either produces a <code>Value</code>
+or helps produce one. If you’re not sure what a function should return,
+it’s probably <code>Result&lt;Value, ParseError&gt;</code>.</p>
+<h3 id="2-for-every-function-signature-purpose-table"><a class="header" href="#2-for-every-function-signature-purpose-table">2. For every function: signature, purpose, table</a></h3>
+<p>Before writing the body of any function, write three things:</p>
+<ol>
+<li><strong>The signature.</strong> What goes in, what comes out? Then ask:
+<ul>
+<li><em>Ownership:</em> does the caller give me the data (<code>String</code>), lend it
+(<code>&amp;str</code>), or let me change it (<code>&amp;mut</code>)?</li>
+<li><em>Failure:</em> can the result be missing (<code>Option</code>) or wrong (<code>Result</code>)?</li>
+</ul>
+</li>
+<li><strong>One sentence describing its job.</strong> If you can’t write that sentence,
+you’re not ready to write code.</li>
+<li><strong>A table.</strong> Either before/after (input → output), or for parsers, a
+<em>“what can come next”</em> table (more on that below).</li>
+</ol>
+<p>Then put the signature in with a <code>todo!()</code> body and run <code>cargo check</code>. If it
+compiles, your types fit together before you’ve written any logic.</p>
+<h3 id="3-write-the-plan-as-comments-then-turn-each-comment-into-code"><a class="header" href="#3-write-the-plan-as-comments-then-turn-each-comment-into-code">3. Write the plan as comments, then turn each comment into code</a></h3>
+<pre><code class="language-rust ignore">pub fn next(&amp;mut self) -&gt; Result&lt;Option&lt;(Span, Token&lt;'a&gt;)&gt;, TokenError&gt; {
+    // 1. skip spaces and tabs
+    // 2. if '#', skip up to (not including) the newline
+    // 3. remember where this token starts
+    // 4. take one char and decide which token it is
+    // 5. return the token with its span
+}</code></pre>
+<p>If you can’t write the comments, the problem isn’t Rust yet. You haven’t
+worked out the steps.</p>
+<h3 id="4-write-the-test-first"><a class="header" href="#4-write-the-test-first">4. Write the test first</a></h3>
+<p>The test defines what “done” means. Make it fail, then make it pass.</p>
+<h3 id="5-get-it-working-then-make-it-nice"><a class="header" href="#5-get-it-working-then-make-it-nice">5. Get it working, then make it nice</a></h3>
+<p>Use <code>.clone()</code>, long <code>if</code> chains, and <code>dbg!</code> anywhere. Once the tests pass,
+clean it up while they stay passing. Then <code>cargo clippy</code>, then commit.</p>
+<h3 id="6-trace-by-hand-when-confused"><a class="header" href="#6-trace-by-hand-when-confused">6. Trace by hand when confused</a></h3>
+<p>The single most useful habit I picked up: when code doesn’t make sense,
+<strong>walk one small input through it on paper</strong>, one row per step, writing
+down every variable. Almost every “aha” moment in this project came from a
+table like that. You’ll see several in this chapter.</p>
+<h3 id="when-youre-stuck"><a class="header" href="#when-youre-stuck">When you’re stuck</a></h3>
+<p>In this order, before asking anyone:</p>
+<ol>
+<li>Read only the <strong>first</strong> compiler error. Later ones are often caused by it.
+<code>rustc --explain E0502</code> gives the long version.</li>
+<li>Shrink the problem. Make the smallest input that breaks, and test just
+that.</li>
+<li>Print what’s actually there with <code>dbg!()</code>. Most bugs are “I assumed this
+was X but it was Y.”</li>
+<li>Explain the problem in a comment, as if to someone else.</li>
+<li>Look for a similar function you already wrote.</li>
+<li>If you catch yourself <strong>guessing</strong>, stop typing and go back to step 2 of
+the game plan. Guessing means the plan isn’t clear yet.</li>
+</ol>
+<hr>
+<h2 id="version-1-one-line-at-a-time"><a class="header" href="#version-1-one-line-at-a-time">Version 1: one line at a time</a></h2>
+<p>The first approach almost everyone reaches for is to read the file line by
+line. Each non-empty line is either a table header (<code>[package]</code>) or a
+key/value pair (<code>name = "demo"</code>):</p>
+<pre><code class="language-rust ignore">for (idx, raw_line) in input.lines().enumerate() {
+    let line = strip_comment(raw_line).trim();
+    if line.is_empty() {
+        continue;
+    }
+    if let Some(rest) = line.strip_prefix('[') {
+        // table header
+    } else {
+        let (key, value) = line.split_once('=').ok_or(/* ... */)?;
+        // parse the value and insert it
+    }
+}</code></pre>
+<p>This gets surprisingly far: strings, integers, booleans, tables, and nested
+headers like <code>[server.dev]</code>. It’s a good first version. But it decides how
+much to read <em>before</em> it knows what it’s reading, and that causes problems:</p>
+<p><strong>A <code>#</code> inside a string looks like a comment.</strong> <code>url = "a#b"</code> gets cut at the
+<code>#</code>. To fix that, <code>strip_comment</code> has to know whether it’s inside quotes,
+which means scanning character by character and keeping track of state:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>fn strip_comment(line: &amp;str) -&gt; &amp;str {
+    let mut inside_quotes = false;
+    for (i, c) in line.char_indices() {
+        if c == '"' {
+            inside_quotes = !inside_quotes; // flip on every quote
+        } else if c == '#' &amp;&amp; !inside_quotes {
+            return &amp;line[..i]; // a real comment: cut here
+        }
+    }
+    line // no comment found
+}
+<span class="boring">}</span></code></pre>
+<p><strong>A comma inside an array is ambiguous.</strong> Splitting <code>["a, b", "c"]</code> on commas
+gives three pieces instead of two. Nested arrays like <code>[[1, 2], [3]]</code> break
+the same way. The fix needs a depth counter as well as quote tracking.</p>
+<p><strong>A value can span several lines.</strong> This is the one that can’t be patched:</p>
+<pre><code class="language-toml">keywords = [
+    "cli",
+    "toml",
+]
+</code></pre>
+<p>A parser that sees one line at a time can’t handle this cleanly.</p>
+<blockquote>
+<p><strong>The lesson:</strong> every fix pushed the code toward scanning one character at
+a time and keeping track of state. When your patches keep pointing in the
+same direction, the design is telling you something. Hitting this wall
+wasn’t a failure. It was what showed me what the next version needed to
+be.</p>
+</blockquote>
+<hr>
+<h2 id="version-2-a-cursor-that-walks-the-text"><a class="header" href="#version-2-a-cursor-that-walks-the-text">Version 2: a cursor that walks the text</a></h2>
+<p>The second version scans characters, and puts the position in a struct so
+every function can share it:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>pub struct Parser&lt;'a&gt; {
+    src: &amp;'a str, // the whole input, borrowed
+    pos: usize,   // byte index of the next unread char
+}
+<span class="boring">}</span></code></pre>
+<p>The key change from version 1: <strong>each parsing function reads exactly what
+it needs and leaves <code>pos</code> just after it.</strong> <code>parse_array</code> keeps reading until
+it finds the matching <code>]</code>, newlines included, and returns. Multi-line arrays
+work without any special code.</p>
+<h3 id="the-low-level-moves"><a class="header" href="#the-low-level-moves">The low-level moves</a></h3>
+<p>A handful of small methods do all the movement. Everything else is built on
+them:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>method</th><th>question it answers</th><th>moves?</th></tr>
+</thead>
+<tbody>
+<tr><td><code>peek</code></td><td>“What’s next?”</td><td>no</td></tr>
+<tr><td><code>bump</code></td><td>“Give me the next one.”</td><td>yes</td></tr>
+<tr><td><code>eat(c)</code></td><td>“Is the next one <code>c</code>? If so, take it.”</td><td>only on a match</td></tr>
+<tr><td><code>expect(c)</code></td><td>“The next one <strong>must</strong> be <code>c</code>.”</td><td>only on a match, else error</td></tr>
+<tr><td><code>skip_ws</code></td><td>“Skip spaces and tabs.”</td><td>over spaces/tabs</td></tr>
+</tbody>
+</table>
+</div>
+<pre><code class="language-rust ignore">impl&lt;'a&gt; Parser&lt;'a&gt; {
+    fn peek(&amp;self) -&gt; Option&lt;char&gt; {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump(&amp;mut self) -&gt; Option&lt;char&gt; {
+        let c = self.peek()?;
+        self.pos += c.len_utf8(); // not += 1: chars can be several bytes
+        Some(c)
+    }
+
+    fn eat(&amp;mut self, c: char) -&gt; bool {
+        if self.peek() == Some(c) {
+            self.bump();
+            return true;
+        }
+        false
+    }
+}</code></pre>
+<p>Three things that took me a while to understand:</p>
+<p><strong>“Taking” a character just means moving <code>pos</code> past it.</strong> Nothing is removed
+from <code>src</code> and nothing is copied. The text never changes; only the marker
+moves forward. That’s also why you can get back what you just read by
+slicing: save <code>let start = self.pos;</code>, move past something, then
+<code>&amp;self.src[start..self.pos]</code> is the text you moved past.</p>
+<p><strong><code>peek</code> takes <code>&amp;self</code>, everything else takes <code>&amp;mut self</code>.</strong> The signature
+tells you which methods can move the position. If a function reads input, it
+moves <code>pos</code>, so it needs <code>&amp;mut self</code>. If it only looks, <code>&amp;self</code> is enough.</p>
+<p><strong>Use <code>peek</code> when you need to decide first, <code>bump</code> when you’ll take it
+regardless.</strong> Inside a string, every character gets taken, so <code>bump</code> is
+right. When reading a number, you need to stop <em>in front of</em> the <code>,</code> or <code>]</code>
+that ends it, because that character belongs to whoever called you. So you
+<code>peek</code>, and only <code>bump</code> if it’s part of the number.</p>
+<h3 id="turning-rules-into-code-what-can-come-next"><a class="header" href="#turning-rules-into-code-what-can-come-next">Turning rules into code: “what can come next”</a></h3>
+<p>This was the idea that made parsing click for me. Before writing a parsing
+function, write down the rules for what’s allowed at each point. For an
+array:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>you just saw…</th><th>what’s allowed next</th></tr>
+</thead>
+<tbody>
+<tr><td><code>[</code></td><td>a value, or <code>]</code> (empty array)</td></tr>
+<tr><td>a value</td><td><code>,</code> or <code>]</code></td></tr>
+<tr><td><code>,</code></td><td>a value, or <code>]</code> (trailing comma)</td></tr>
+<tr><td><code>]</code></td><td>done</td></tr>
+</tbody>
+</table>
+</div>
+<p>Then each row becomes a line of code:</p>
+<pre><code class="language-rust ignore">fn parse_array(&amp;mut self) -&gt; Result&lt;Value, ParseError&gt; {
+    self.expect('[')?;
+    let mut items = Vec::new();
+    loop {
+        self.skip_ws_comments_newlines();    // newlines are fine in arrays
+        if self.eat(']') {                   // after [ or , -&gt; ] is allowed
+            break;
+        }
+        items.push(self.parse_value()?);     // read ONE whole value
+        self.skip_ws_comments_newlines();
+        if self.eat(',') {                   // after a value -&gt; , ...
+            continue;
+        }
+        self.expect(']')?;                   // ... or it MUST be ]
+        break;
+    }
+    Ok(Value::Array(items))
+}</code></pre>
+<p><strong><code>eat</code> is for things that may be there; <code>expect</code> is for things that must
+be.</strong> A comma after an item is optional (the last item has none), so it’s
+<code>eat(',')</code>. The closing <code>]</code> is required, so it’s <code>expect(']')</code>, and if it’s
+missing the error says so.</p>
+<p>When I first looked at a trace of this function, it seemed to call methods
+in a random order, as if it were guessing. It isn’t. Each call corresponds
+to one row of the table, and <code>eat</code> is how the code chooses between the two
+allowed options.</p>
+<h3 id="recursion-does-the-heavy-lifting"><a class="header" href="#recursion-does-the-heavy-lifting">Recursion does the heavy lifting</a></h3>
+<p><code>parse_value</code> looks at the first character and decides which function to
+call:</p>
+<pre><code class="language-rust ignore">fn parse_value(&amp;mut self) -&gt; Result&lt;Value, ParseError&gt; {
+    match self.peek() {                    // look, don't take
+        Some('"')  =&gt; Ok(Value::String(self.parse_basic_string()?)),
+        Some('\'') =&gt; Ok(Value::String(self.parse_literal_string()?)),
+        Some('[')  =&gt; self.parse_array(),
+        Some('{')  =&gt; self.parse_inline_table(),
+        Some(_)    =&gt; self.parse_number_or_bool(),
+        None =&gt; Err(/* "expected a value, found end of input" */),
+    }
+}</code></pre>
+<p><code>parse_array</code> calls <code>parse_value</code> for each item, and <code>parse_value</code> can call
+<code>parse_array</code> again. So <code>[[1, 2], [3]]</code> works without any code written
+specifically for nested arrays. This is called <strong>recursive descent</strong>, and
+it’s how most hand-written parsers work.</p>
+<p>It also means commas inside strings stop being a problem. <code>parse_basic_string</code>
+reads the whole string, comma included, before the array loop ever sees it.
+All the depth counting and quote tracking from version 1 disappears.</p>
+<hr>
+<h2 id="version-3-a-separate-tokenizer"><a class="header" href="#version-3-a-separate-tokenizer">Version 3: a separate tokenizer</a></h2>
+<p>For the rebuild, I split character handling into its own layer, following
+the shape of <code>basic-toml</code>. Its <code>tokens.rs</code> file is a good one to read: it
+has a <code>Tokenizer</code> struct with methods very like <code>peek</code>, <code>eat</code> and <code>expect</code>,
+and it produces tokens for a separate parser to consume.</p>
+<h3 id="two-levels-of-next"><a class="header" href="#two-levels-of-next">Two levels of “next”</a></h3>
+<p>Now there are two levels doing the same kind of job:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>level</th><th>methods</th><th>works on</th><th>used by</th></tr>
+</thead>
+<tbody>
+<tr><td>characters</td><td><code>peek_char</code>, <code>bump_char</code></td><td><code>char</code>s</td><td>the tokenizer itself</td></tr>
+<tr><td>tokens</td><td><code>peek</code>, <code>next</code></td><td><code>Token</code>s</td><td>the parser</td></tr>
+</tbody>
+</table>
+</div>
+<p>Think of letters and words. The tokenizer reads letters to put together
+words. The parser only ever reads words. All the skipping, grouping and
+escape handling lives in one place, and the parser’s code becomes “expect
+<code>LeftBracket</code>, loop over values, expect <code>RightBracket</code>” without whitespace
+handling scattered through it.</p>
+<pre><code class="language-rust ignore">#[derive(Debug, PartialEq)]
+pub enum Token&lt;'a&gt; {
+    LeftBracket,  // [
+    RightBracket, // ]
+    LeftBrace,    // {
+    RightBrace,   // }
+    Equals,       // =
+    Comma,        // ,
+    Period,       // .
+    Newline,
+    Keylike(&amp;'a str),
+    // strings come next
+}</code></pre>
+<h3 id="the-context-problem-and-keylike"><a class="header" href="#the-context-problem-and-keylike">The context problem, and <code>Keylike</code></a></h3>
+<p>In TOML, what a bare word <em>is</em> depends on where it appears:</p>
+<pre><code class="language-toml">1234 = 5678
+</code></pre>
+<p>The <code>1234</code> on the left is a <strong>key</strong>; the <code>5678</code> on the right is an
+<strong>integer</strong>. The tokenizer doesn’t know which side of the <code>=</code> it’s on. So,
+like <code>basic-toml</code>, it produces a vague <code>Keylike</code> token for any run of
+letters, digits, <code>_</code> and <code>-</code>, and leaves the decision to the parser, which
+does know.</p>
+<p>This also shows the trade-off of a separate tokenizer. Because <code>.</code> separates
+dotted keys (<code>a.b</code>), it can’t be part of a <code>Keylike</code>, so a float like <code>3.14</code>
+arrives as three tokens that the parser has to put back together. One-layer
+parsers always know where they are, so context is free. Two-layer parsers
+have simpler pieces, but need tricks like this.</p>
+<h3 id="spans-remembering-where-things-came-from"><a class="header" href="#spans-remembering-where-things-came-from">Spans: remembering where things came from</a></h3>
+<p>A <strong>span</strong> is a range of bytes in the source:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize, // inclusive
+    pub end: usize,   // exclusive
+}
+<span class="boring">}</span></code></pre>
+<p>The tokenizer returns every token with its span. It’s the same idea as
+<code>let start = self.pos; ... &amp;self.src[start..self.pos]</code>, except the range is
+kept with the result instead of thrown away. The payoff is errors that point
+at the exact characters that caused them:</p>
+<pre><code class="language-text">line 1, col 8: a newline inside a string is invalid TOML
+  name = "Tom
+         ^^^^
+</code></pre>
+<h3 id="line-and-column-worked-out-only-when-needed"><a class="header" href="#line-and-column-worked-out-only-when-needed">Line and column, worked out only when needed</a></h3>
+<p>My first versions kept a <code>line</code> counter and added 1 every time <code>bump</code> passed
+a newline. <code>basic-toml</code>’s tokenizer has no line counter at all: it works with
+byte offsets, and you can work out the line and column from an offset
+only when an error actually happens:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>/// Converts a byte `offset` in `src` into a 1-indexed `(line, col)`.
+/// `col` counts chars, not bytes.
+fn line_col(src: &amp;str, offset: usize) -&gt; (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for ch in src[..offset].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+<span class="boring">}</span></code></pre>
+<p>The scanning code gets simpler, and errors still get human-readable
+positions.</p>
+<h3 id="rn-in-one-place"><a class="header" href="#rn-in-one-place"><code>\r\n</code> in one place</a></h3>
+<p>Windows files end lines with <code>\r\n</code>. <code>basic-toml</code> wraps its character
+iterator in a small adapter that turns each <code>\r\n</code> into a single <code>\n</code>, so
+nothing downstream has to care. With a <code>pos</code> cursor you can do the same
+thing directly in <code>peek_char</code> and <code>bump_char</code>.</p>
+<p>One bug taught me a rule here: <strong>peek and bump must always agree about what
+the next character is.</strong> I first changed <code>bump_char</code> to return <code>\n</code> for
+<code>\r\n</code> but left <code>peek_char</code> returning <code>\r</code>. Code that peeked to decide what
+to do saw a different character from the one it then took. The fix was to
+have both check the raw text the same way:</p>
+<pre><code class="language-rust ignore">fn peek_char(&amp;self) -&gt; Option&lt;char&gt; {
+    let rest = &amp;self.src[self.pos..];
+    if rest.starts_with("\r\n") {
+        return Some('\n');
+    }
+    rest.chars().next()
+}
+
+fn bump_char(&amp;mut self) -&gt; Option&lt;char&gt; {
+    let rest = &amp;self.src[self.pos..];
+    if rest.starts_with("\r\n") {
+        self.pos += 2;
+        return Some('\n');
+    }
+    let c = rest.chars().next()?;
+    self.pos += c.len_utf8();
+    Some(c)
+}</code></pre>
+<hr>
+<h2 id="the-rust-gaps-this-filled"><a class="header" href="#the-rust-gaps-this-filled">The Rust gaps this filled</a></h2>
+<p>These are the things I didn’t understand going in, each with the mistake
+that taught it to me. If you’re working through the Rust Book and these feel
+fuzzy, a parser is a good place to make them concrete.</p>
+<h3 id="state-in-a-loop-flag"><a class="header" href="#state-in-a-loop-flag">State in a loop: <code>!flag</code></a></h3>
+<pre><code class="language-rust ignore">inside_quotes = !inside_quotes;</code></pre>
+<p>This confused me at first: “if I found a quote, I’m inside quotes, so why
+the opposite?” The answer is that <strong>the same line runs again for every
+quote.</strong> It starts <code>false</code>; the first quote makes it <code>true</code>; the second
+makes it <code>false</code>. The variable remembers what happened earlier so each pass
+through the loop can use it. That’s what “state” means. Writing out a table,
+one row per character, is how it made sense to me.</p>
+<h3 id="slices-are-views-not-copies"><a class="header" href="#slices-are-views-not-copies">Slices are views, not copies</a></h3>
+<p><code>&amp;line[..i]</code> and <code>&amp;self.src[start..self.pos]</code> don’t allocate anything.
+They’re a pointer into the existing string plus a length. That’s why a
+function can return <code>&amp;str</code> without creating a new <code>String</code>.</p>
+<p>Two related details:</p>
+<ul>
+<li><code>src[range]</code> on its own is a <code>str</code>, which has no size known at compile
+time. You almost always need a reference: <code>&amp;src[range]</code>. When you call a
+method straight away, like <code>src[a..].chars()</code>, Rust adds the <code>&amp;</code> for you
+(auto-ref), which is why you sometimes see it without one.</li>
+<li>Indexes are <strong>byte</strong> offsets. <code>é</code> is two bytes. Slicing in the middle of a
+character panics, which is why <code>bump</code> advances by <code>c.len_utf8()</code> instead of
+by 1.</li>
+</ul>
+<h3 id="let-start--selfpos-copies-the-number"><a class="header" href="#let-start--selfpos-copies-the-number"><code>let start = self.pos;</code> copies the number</a></h3>
+<p><code>start</code> doesn’t follow <code>pos</code> around. It’s a copy of the number at that
+moment, because <code>usize</code> is <code>Copy</code>. That’s exactly why it works as a marker.</p>
+<p>I learned this the hard way: I put <code>let start = self.pos;</code> <em>outside</em> the
+document loop, so it was set once to 0 and every error pointed at the start
+of the file. Where you put that line decides what it marks.</p>
+<h3 id="methods-that-change-things-usually-return-nothing"><a class="header" href="#methods-that-change-things-usually-return-nothing">Methods that change things usually return nothing</a></h3>
+<pre><code class="language-rust ignore">let full_path = current_path.extend(parts); // full_path is (), not a Vec!</code></pre>
+<p><code>push</code>, <code>extend</code>, <code>insert</code> and <code>sort</code> take <code>&amp;mut self</code> and change the
+collection <strong>in place</strong>. They don’t return the new collection. <code>pop</code> returns
+the item it removed, not what’s left. Check the signature in the docs:
+<code>fn extend(&amp;mut self, ...)</code> with no <code>-&gt;</code> tells you it returns nothing.</p>
+<p>The same mistake in the other direction:</p>
+<pre><code class="language-rust ignore">let parts = split_key(key).pop(); // parts is Option&lt;String&gt;; the Vec is gone</code></pre>
+<p>If you need both the collection and the popped item, keep the collection in
+a variable first, then pop from it.</p>
+<h3 id="clone-before-you-change-something-you-still-need"><a class="header" href="#clone-before-you-change-something-you-still-need">Clone before you change something you still need</a></h3>
+<pre><code class="language-rust ignore">let mut full_path = current_path.clone();
+full_path.extend(parts);</code></pre>
+<p><code>current_path</code> records which <code>[section]</code> you’re in, and every later line in
+that section needs it unchanged. Extending it directly would quietly put
+later keys into the wrong table. The clone isn’t about ownership; it’s about
+not changing something that’s still needed.</p>
+<h3 id="-from-and-map_err"><a class="header" href="#-from-and-map_err"><code>?</code>, <code>From</code> and <code>map_err</code></a></h3>
+<p><code>?</code> returns early on an error, but it can only pass an error up if it can
+convert it into your function’s error type. It does that by calling
+<code>From::from</code>. So this impl is what makes <code>parser::parse(input)?</code> work inside a
+function returning <code>ManifestError</code>:</p>
+<pre><code class="language-rust ignore">impl From&lt;ParseError&gt; for ManifestError {
+    fn from(e: ParseError) -&gt; Self {
+        ManifestError::Parse(e)
+    }
+}</code></pre>
+<p>When there’s no <code>From</code> impl, and there shouldn’t be one because the
+conversion needs extra information, use <code>map_err</code>. My table helpers return a
+plain <code>String</code> message because they don’t know <em>where</em> in the file they
+are. The parser method that calls them does know, so it adds the position:</p>
+<pre><code class="language-rust ignore">let table = get_or_create_table(&amp;mut root, &amp;full_path)
+    .map_err(|msg| self.error(start, msg))?;</code></pre>
+<p>The helper says <em>what</em> went wrong; the caller says <em>where</em>.</p>
+<p>One clippy lesson along the way: <code>Ok(some_call()?)</code> takes a <code>Result</code> apart
+and rebuilds it. If <code>some_call()</code> already returns exactly your function’s
+return type, just return it.</p>
+<h3 id="return-the-most-specific-type"><a class="header" href="#return-the-most-specific-type">Return the most specific type</a></h3>
+<p>I originally had <code>parse_basic_string</code> return <code>Value::String</code>. Then I needed
+the same function for quoted keys, which need a plain <code>String</code>. Unwrapping a
+<code>Value</code> back into a <code>String</code> would have added an error case that could never
+happen.</p>
+<p>The fix: return <code>String</code>, and let the one caller that needs a <code>Value</code> wrap
+it. A <code>String</code> easily becomes a <code>Value</code>; going back the other way needs a
+check.</p>
+<h3 id="lifetimes-tokens-borrow-from-the-text-not-the-tokenizer"><a class="header" href="#lifetimes-tokens-borrow-from-the-text-not-the-tokenizer">Lifetimes: tokens borrow from the text, not the tokenizer</a></h3>
+<pre><code class="language-rust ignore">pub fn next(&amp;mut self) -&gt; Result&lt;Option&lt;(Span, Token&lt;'a&gt;)&gt;, TokenError&gt;</code></pre>
+<p><code>Keylike(&amp;'a str)</code> is a slice of the source text. The <code>'a</code> in the return
+type says the token borrows from <strong>the source</strong>, not from <code>&amp;mut self</code>. If the
+token borrowed from the tokenizer, you couldn’t call <code>next()</code> again while
+holding a token, because the tokenizer would still be borrowed. The
+tokenizer is temporary machinery; the text is what the tokens point into.</p>
+<h3 id="private-by-default"><a class="header" href="#private-by-default">Private by default</a></h3>
+<p>I used to think everything in a library had to be <code>pub</code>. It’s the opposite:
+<strong>only what users call is public.</strong> For a parser that’s usually <code>parse</code>,
+<code>Value</code>, <code>Table</code> and the error types. The <code>Parser</code> struct, its methods and
+the helper functions stay private.</p>
+<ul>
+<li>Unit tests (<code>#[cfg(test)] mod tests</code> in the same file) can still see
+private items.</li>
+<li>Integration tests (<code>tests/*.rs</code>) are compiled as a separate crate and see
+only <code>pub</code> items, just like real users.</li>
+<li><code>cargo doc --open</code> shows your real public API. Everything listed there is
+a promise you can’t change without a breaking release.</li>
+</ul>
+<h3 id="traits-are-for-many-types-not-for-grouping-methods"><a class="header" href="#traits-are-for-many-types-not-for-grouping-methods">Traits are for many types, not for grouping methods</a></h3>
+<p>To group related methods, use <code>impl</code> blocks and modules. Use a trait when
+<strong>many types need the same operation.</strong> <code>serde</code>’s <code>Deserialize</code> is a trait
+because <code>String</code>, <code>Vec&lt;T&gt;</code>, <code>bool</code> and thousands of user structs all need to
+be built from data, and one function like <code>toml::from_str&lt;T: Deserialize&gt;</code>
+should work for all of them.</p>
+<p>The standard traits are worth implementing because they fit your types into
+patterns Rust users already know:</p>
+<ul>
+<li><code>impl FromStr for Manifest</code>, so callers can write <code>text.parse::&lt;Manifest&gt;()</code></li>
+<li><code>impl Display for Value</code>, to write a value back out as TOML</li>
+</ul>
+<p>You can’t write <code>impl FromStr for Table</code> when <code>Table</code> is a <code>BTreeMap</code>: both
+the trait and the type come from std, and Rust’s <strong>orphan rule</strong> only lets
+you implement a trait if your crate owns the trait or the type. That’s why a
+free <code>parse()</code> function is the normal entry point.</p>
+<h3 id="small-tools-that-came-up-constantly"><a class="header" href="#small-tools-that-came-up-constantly">Small tools that came up constantly</a></h3>
+<ul>
+<li>
+<p><code>matches!(c, '_' | '-')</code> turns a pattern into a <code>bool</code>, so you can use it
+in an <code>if</code> or <code>while</code>. <code>matches!(self.peek(), Some(' ' | '\t'))</code> checks
+“it’s <code>Some</code> <em>and</em> a space or tab” in one expression.</p>
+</li>
+<li>
+<p><strong>Match guards:</strong> <code>Some(c) if is_keylike(c) =&gt; { ... }</code> only matches when
+the condition is true.</p>
+</li>
+<li>
+<p>Collecting into <code>Result&lt;Vec&lt;_&gt;, _&gt;</code> stops at the first error:</p>
+<pre><code class="language-rust ignore">let values: Result&lt;Vec&lt;Value&gt;, ParseError&gt; =
+    pieces.iter().map(|p| parse_value(p)).collect();</code></pre>
+</li>
+<li>
+<p><strong>Debug vs Display.</strong> When <code>assert_eq!</code> failed on a string, it printed
+<code>"say \\\"hi\\\""</code>, and I thought my code had added backslashes. It hadn’t.
+Debug output shows strings the way you’d write them in Rust source, with
+extra escaping. <code>println!("{s}")</code> shows the real characters.</p>
+</li>
+</ul>
+<hr>
+<h2 id="testing-a-parser"><a class="header" href="#testing-a-parser">Testing a parser</a></h2>
+<h3 id="ignored-tests-as-a-roadmap"><a class="header" href="#ignored-tests-as-a-roadmap">Ignored tests as a roadmap</a></h3>
+<p>I wrote a test for every planned feature up front and marked it
+<code>#[ignore = "step 4"]</code>. <code>cargo test</code> stayed green, and
+<code>cargo test -- --ignored</code> was my to-do list. For each step: remove one
+<code>#[ignore]</code>, watch it fail, make it pass, commit.</p>
+<h3 id="one-thing-at-a-time-check-what-changed"><a class="header" href="#one-thing-at-a-time-check-what-changed">One thing at a time, check what changed</a></h3>
+<p>A good test does one thing, then checks both what it returned <em>and</em> what
+changed:</p>
+<pre><code class="language-rust ignore">#[test]
+fn eatc_only_eats_on_match() {
+    let mut t = Tokenizer::new("a = 1");
+
+    assert!(!t.eatc('x'));                 // wrong char: false...
+    assert_eq!(t.peek_char(), Some('a'));  // ...and didn't move
+
+    assert!(t.eatc('a'));                  // right char: true...
+    assert_eq!(t.peek_char(), Some(' '));  // ...and moved past it
+}</code></pre>
+<h3 id="test-behaviour-not-internals"><a class="header" href="#test-behaviour-not-internals">Test behaviour, not internals</a></h3>
+<p>When I replaced the line-based parser, tests for <code>strip_comment</code> and
+<code>split_key</code> stopped compiling because those functions no longer existed.
+The behaviour they protected still mattered: comments are ignored, <code>#</code>
+inside a string is kept, <code>a . b</code> is a valid key. So I rewrote them to test
+the same behaviour through <code>parse</code>:</p>
+<pre><code class="language-rust ignore">#[test]
+fn hash_inside_string_is_kept() {
+    let t = parse(r##"url = "a#b" # c"##).unwrap();
+    assert_eq!(t["url"].as_str(), Some("a#b"));
+}</code></pre>
+<p>Tests written against the public API survive the next refactor too.</p>
+<h3 id="test-the-edge-cases-your-doc-comments-promise"><a class="header" href="#test-the-edge-cases-your-doc-comments-promise">Test the edge cases your doc comments promise</a></h3>
+<p>If a doc comment says “columns count characters, not bytes,” write a test
+with <code>é</code> in it. If it has a <code># Panics</code> section, check it with
+<code>#[should_panic]</code>. That turns the doc comment into something that’s checked,
+not just stated.</p>
+<h3 id="use-a-real-test-suite"><a class="header" href="#use-a-real-test-suite">Use a real test suite</a></h3>
+<p><a href="https://github.com/toml-lang/toml-test"><code>toml-test</code></a> is the official TOML
+compliance suite: hundreds of valid and invalid files with expected output.
+Running it shows exactly which parts of the spec you’re missing.</p>
+<hr>
+<h2 id="going-back-the-other-way-serialization"><a class="header" href="#going-back-the-other-way-serialization">Going back the other way: serialization</a></h2>
+<p>Serializing is parsing in reverse, and it’s easier. When parsing, you don’t
+know what’s coming, so you peek at characters to decide. When serializing,
+you already know exactly what you have, so you <code>match</code> on the <code>Value</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>parsing (text → data)</th><th>serializing (data → text)</th></tr>
+</thead>
+<tbody>
+<tr><td><code>parse_value</code> peeks at a char</td><td><code>Display for Value</code> matches the variant</td></tr>
+<tr><td><code>parse_basic_string</code> decodes escapes</td><td>the <code>String</code> arm adds escapes</td></tr>
+<tr><td><code>parse_array</code>: <code>[</code>, loop, <code>,</code>, <code>]</code></td><td>write <code>[</code>, items joined with <code>, </code>, <code>]</code></td></tr>
+<tr><td><code>parse_document</code> loops over lines</td><td>write plain keys, then <code>[headers]</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>There’s no position to track and the data can’t be invalid, so most of the
+error handling disappears. What’s left are choices the file used to make for
+you: inline table or <code>[header]</code>? Does <code>1.0</code> need its <code>.0</code> so it doesn’t come
+back as an integer?</p>
+<p>One rule catches people out: <strong>in each table, write plain keys before any
+<code>[headers]</code></strong>. Otherwise keys written after a header end up inside that
+header’s table when the file is read back.</p>
+<p>The test for a serializer is a round trip: <code>parse(to_string(t)) == t</code>.</p>
+<p>That round-trips the <em>data</em>, not the <em>text</em>. Comments disappear, keys get
+sorted (if you use <code>BTreeMap</code>) and <code>1_000</code> comes back as <code>1000</code>. Preserving
+the text exactly is what <a href="https://docs.rs/toml_edit"><code>toml_edit</code></a> does, by
+storing the whitespace and comments around every item and the original text
+of every value. That’s how <code>cargo add</code> can edit your <code>Cargo.toml</code> without
+losing your comments.</p>
+<hr>
+<h2 id="how-this-relates-to-serde"><a class="header" href="#how-this-relates-to-serde">How this relates to serde</a></h2>
+<p>Here’s roughly my hand-written manifest converter, written with <code>serde</code>:</p>
+<pre><code class="language-rust ignore">#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    edition: Option&lt;String&gt;,
+    #[serde(default)]
+    authors: Vec&lt;String&gt;,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Dependency {
+    Simple(String),
+    Detailed {
+        version: Option&lt;String&gt;,
+        #[serde(default)]
+        features: Vec&lt;String&gt;,
+        #[serde(default)]
+        optional: bool,
+    },
+}</code></pre>
+<p>Every attribute matches a function I’d written by hand:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>serde</th><th>the hand-written version</th></tr>
+</thead>
+<tbody>
+<tr><td>a <code>String</code> field</td><td><code>required_str</code>: error if missing</td></tr>
+<tr><td>an <code>Option&lt;String&gt;</code> field</td><td><code>optional_str</code></td></tr>
+<tr><td><code>#[serde(default)]</code> on a <code>Vec</code></td><td>missing list → empty <code>Vec</code></td></tr>
+<tr><td><code>#[serde(default)]</code> on a <code>bool</code></td><td><code>.unwrap_or(false)</code></td></tr>
+<tr><td><code>#[serde(untagged)]</code> enum</td><td><code>match</code> on string vs table</td></tr>
+<tr><td>field names as keys</td><td>no more <code>"author"</code> vs <code>"authors"</code> typos</td></tr>
+</tbody>
+</table>
+</div>
+<p>That last row is a real bug I had: a string key with a typo compiled fine,
+returned an empty list, and only a test caught it. The compiler can’t check
+strings. serde avoids that whole class of bug by using the field names as
+keys.</p>
+<p>To see what the derive generates, run <code>cargo install cargo-expand</code>, then
+<code>cargo expand</code> on a small struct. You’ll recognise the shape: match on key
+names, convert each field, report missing ones.</p>
+<hr>
+<h2 id="halfway-to-a-toy-language"><a class="header" href="#halfway-to-a-toy-language">Halfway to a toy language</a></h2>
+<p>A TOML parser is most of the way to a programming language. A language uses
+the same pipeline, with one more stage at the end:</p>
+<pre><code class="language-text">source ──tokenizer──► tokens ──parser──► tree ──interpreter──► result
+</code></pre>
+<p>TOML stops at the tree, because data just <em>is</em>. In a language, the tree is
+code, and an <strong>interpreter</strong> walks it and runs it. For <code>1 + 2 * 3</code>, the
+parser builds:</p>
+<pre><code class="language-text">Add
+├── Number(1)
+└── Multiply
+    ├── Number(2)
+    └── Number(3)
+</code></pre>
+<p>and the interpreter is a recursive function with the same shape as
+<code>Display for Value</code>:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>enum Expr {
+    Number(f64),
+    Add(Box&lt;Expr&gt;, Box&lt;Expr&gt;),
+    Multiply(Box&lt;Expr&gt;, Box&lt;Expr&gt;),
+}
+
+fn eval(e: &amp;Expr) -&gt; f64 {
+    match e {
+        Expr::Number(n) =&gt; *n,
+        Expr::Add(a, b) =&gt; eval(a) + eval(b),
+        Expr::Multiply(a, b) =&gt; eval(a) * eval(b),
+    }
+}
+<span class="boring">}</span></code></pre>
+<p>(The <code>Box</code> is needed because an enum can’t contain itself directly: its size
+would be infinite. A <code>Box</code> is a fixed-size pointer to the next level.)</p>
+<p>Only two things are really new compared with TOML:</p>
+<ul>
+<li><strong>Operator precedence.</strong> <code>1 + 2 * 3</code> has to group as <code>1 + (2 * 3)</code>. The
+standard fix is recursive descent with one function per precedence level.</li>
+<li><strong>State while running.</strong> <code>x</code> means “whatever <code>x</code> was set to”, so the
+interpreter keeps variables in something like a <code>HashMap</code>.</li>
+</ul>
+<p>Everything else (tokens, spans, <code>peek</code> and <code>expect</code>, “what can come next”
+tables, recursion) you’ve already built. A natural order from here: a
+calculator, then variables, then <code>if</code> and loops, then functions.</p>
+<hr>
+<h2 id="where-to-go-next"><a class="header" href="#where-to-go-next">Where to go next</a></h2>
+<ul>
+<li><strong>Read <a href="https://github.com/dtolnay/basic-toml"><code>basic-toml</code></a>.</strong> Start with
+<code>src/tokens.rs</code>. Trace one short input through it by hand. Compare each
+piece with your own: what did it handle that you didn’t?</li>
+<li><strong>Run <a href="https://github.com/toml-lang/toml-test"><code>toml-test</code></a></strong> against your
+parser and work through the failures.</li>
+<li><strong>Fuzz it</strong> with <code>cargo-fuzz</code>. With all that slicing, it will find panics.</li>
+<li><strong>Rewrite it from memory.</strong> Delete your parser and write it again with only
+the tests to check against. Whatever you get stuck on is what you haven’t
+really learned yet.</li>
+<li><strong>Build a toy language.</strong> It’s the same pipeline with one more stage: an
+interpreter that walks the tree and runs it. Robert Nystrom’s
+<a href="https://craftinginterpreters.com"><em>Crafting Interpreters</em></a> (free online)
+walks through exactly that. After a TOML parser, its first chapters
+(scanner, tokens, recursive descent) will feel familiar.</li>
+</ul>
+<h2 id="credits"><a class="header" href="#credits">Credits</a></h2>
+<ul>
+<li><a href="https://github.com/dtolnay/basic-toml"><code>basic-toml</code></a> by David Tolnay,
+forked from version 0.5 of the <code>toml</code> crate by Alex Crichton, was the main
+reference for the tokenizer design, <code>Keylike</code>, spans and <code>\r\n</code> handling.</li>
+<li><a href="https://docs.rs/toml_edit"><code>toml_edit</code></a> for the ideas behind
+format-preserving parsing.</li>
+<li><a href="https://toml.io">The TOML spec</a> and
+<a href="https://github.com/toml-lang/toml-test"><code>toml-test</code></a>.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="error-handling-basics"><a class="header" href="#error-handling-basics">Error handling basics</a></h1>
 <h2 id="library-crates"><a class="header" href="#library-crates">Library crates</a></h2>
 <ul>
@@ -1967,7 +2788,7 @@ pub fn derive_mini_error(input: TokenStream) -&gt; TokenStream {
 }</code></pre>
 <p>Replace <code>thiserror::Error</code> with <code>MiniError</code> in Pass 3 and the program behaves
 identically:</p>
-<pre class="playground"><code class="language-rust"><span class="boring">use std::{error::Error, fs, io, num::ParseIntError};
+<pre><code class="language-rust noplayground"><span class="boring">use std::{error::Error, fs, io, num::ParseIntError};
 </span>use mini_error::MiniError;
 
 #[derive(Debug, MiniError)]
